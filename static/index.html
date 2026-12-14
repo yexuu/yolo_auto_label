@@ -119,7 +119,7 @@ async function poll() {
     render(job);
     if (job.status === "queued" || job.status === "running") { timer = setTimeout(poll, 1500); return; }
   } catch (e) {
-    $("#status").innerHTML = `<span class="err">查询失败：${e.message}</span>`;
+    $("#status").innerHTML = `<span class="err">查询失败：${escapeHtml(e.message)}</span>`;
     timer = setTimeout(poll, 3000); return;
   }
   $("#run").disabled = false;
@@ -129,7 +129,7 @@ function render(job) {
   $("#bar").max = job.total; $("#bar").value = job.done;
   let s = `${STATUS[job.status]}：${job.done}/${job.total}`;
   if (job.failed) s += ` <span class="err">（失败 ${job.failed} 张，不计入下载）</span>`;
-  if (job.error) s += ` <span class="err">${job.error}</span>`;
+  if (job.error) s += ` <span class="err">${escapeHtml(job.error)}</span>`;
   $("#status").innerHTML = s;
   $("#legend").innerHTML = job.keywords.map((k, i) => `<span><i style="background:${color(i)}"></i>${i}: ${escapeHtml(k)}</span>`).join("");
   $("#download").disabled = job.status !== "done";

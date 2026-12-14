@@ -1,0 +1,7 @@
+# 统一使用 LF 换行，避免在 Windows 上检出后脚本出现 \r 导致 bash 报错
+* text=auto eol=lf
+*.sh text eol=lf
+*.pt binary
+*.pth binary
+*.jpg binary
+*.png binary

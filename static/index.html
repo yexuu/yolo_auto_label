@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YOLO 自动标注</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --fg:#1f2328; --muted:#656d76; --line:#d0d7de; --accent:#0969da; --bg:#f6f8fa; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; color:var(--fg); background:var(--bg); }
+  header { padding:14px 24px; background:#fff; border-bottom:1px solid var(--line); font-size:18px; font-weight:600; }
+  main { max-width:1200px; margin:20px auto; padding:0 16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:18px; margin-bottom:16px; }
+  .row { display:flex; gap:24px; flex-wrap:wrap; margin-bottom:14px; align-items:center; }
+  label.title { width:84px; color:var(--muted); }
+  #drop { border:2px dashed var(--line); border-radius:8px; padding:26px; text-align:center; color:var(--muted); cursor:pointer; }
+  #drop.over { border-color:var(--accent); background:#eef6ff; }
+  input[type=text] { flex:1; min-width:300px; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font-size:14px; }
+  button { padding:8px 20px; border:0; border-radius:6px; background:var(--accent); color:#fff; font-size:14px; cursor:pointer; }
+  button:disabled { background:#8c959f; cursor:not-allowed; }
+  .hint { color:var(--muted); font-size:12px; }
+  progress { width:100%; height:14px; }
+  #status { margin:8px 0; }
+  .err { color:#cf222e; } .warn { color:#9a6700; }
+  #legend span { display:inline-block; margin-right:14px; }
+  #legend i { display:inline-block; width:12px; height:12px; margin-right:4px; vertical-align:-1px; border-radius:2px; }
+  #grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:12px; }
+  .item { border:1px solid var(--line); border-radius:6px; overflow:hidden; background:#fff; }
+  .item canvas { width:100%; display:block; background:#eaeef2; cursor:zoom-in; }
+  .item .meta { padding:6px 8px; font-size:12px; word-break:break-all; }
+  #viewer { position:fixed; inset:0; background:rgba(0,0,0,.85); display:none; align-items:center; justify-content:center; z-index:9; }
+  #viewer canvas { max-width:95vw; max-height:95vh; }
+</style>
+</head>
+<body>
+<header>YOLO 自动标注（LocateAnything / VLX-Seek）</header>
+<main>
+  <div class="card">
+    <div id="drop">点击或拖拽图片到此处（可多选）<div id="picked" class="hint"></div></div>
+    <input id="files" type="file" accept="image/*" multiple hidden>
+    <div class="row" style="margin-top:14px">
+      <label class="title">关键词</label>
+      <input id="keywords" type="text" placeholder="如：person, car, 水尺（逗号分隔，顺序即类别 ID）">
+    </div>
+    <div class="hint" style="margin:-8px 0 14px 108px">LocateAnything 建议用英文关键词；VLX-Seek 中英文均可</div>
+    <div class="row">
+      <label class="title">模型</label>
+      <label><input type="radio" name="model" value="locate_anything" checked> LocateAnything-3B</label>
+      <label><input type="radio" name="model" value="vlx_seek"> VLX-Seek-1.5-10B</label>
+    </div>
+    <div class="row">
+      <label class="title">识别类型</label>
+      <label><input type="radio" name="task" value="detect" checked> detect（检测框）</label>
+      <label><input type="radio" name="task" value="segment"> segment（分割多边形）</label>
+    </div>
+    <button id="run">开始识别</button>
+    <span class="hint">切换模型时首次加载需 10～60 秒</span>
+  </div>
+
+  <div class="card" id="result" hidden>
+    <div class="row" style="justify-content:space-between;margin-bottom:6px">
+      <div id="status"></div>
+      <button id="download" disabled>下载 YOLO 数据集</button>
+    </div>
+    <progress id="bar" value="0" max="1"></progress>
+    <div id="legend" style="margin:10px 0"></div>
+    <div id="grid"></div>
+  </div>
+</main>
+<div id="viewer"><canvas></canvas></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const COLORS = ["#e6194b","#3cb44b","#4363d8","#f58231","#911eb4","#42d4f4","#f032e6",
+                "#bfef45","#fabed4","#469990","#dcbeff","#9a6324","#800000","#aaffc3","#808000","#000075"];
+const color = i => COLORS[i % COLORS.length];
+const STATUS = {queued:"排队中", running:"识别中", done:"已完成", failed:"失败"};
+let files = [], jobId = null, timer = null, drawn = {};
+
+function pick(list) {
+  files = [...list].filter(f => f.type.startsWith("image/"));
+  $("#picked").textContent = files.length ? `已选择 ${files.length} 张图片` : "";
+}
+$("#drop").onclick = () => $("#files").click();
+$("#files").onchange = e => pick(e.target.files);
+["dragenter","dragover"].forEach(t => $("#drop").addEventListener(t, e => { e.preventDefault(); $("#drop").classList.add("over"); }));
+["dragleave","drop"].forEach(t => $("#drop").addEventListener(t, e => { e.preventDefault(); $("#drop").classList.remove("over"); }));
+$("#drop").addEventListener("drop", e => pick(e.dataTransfer.files));
+
+$("#run").onclick = async () => {
+  const keywords = $("#keywords").value.trim();
+  if (!files.length) return alert("请先选择图片");
+  if (!keywords) return alert("请输入关键词");
+  const fd = new FormData();
+  files.forEach(f => fd.append("files", f, f.name));
+  fd.append("keywords", keywords);
+  fd.append("model", document.querySelector("input[name=model]:checked").value);
+  fd.append("task", document.querySelector("input[name=task]:checked").value);
+  $("#run").disabled = true;
+  try {
+    const r = await fetch("api/jobs", {method:"POST", body:fd});
+    const body = await r.json();
+    if (!r.ok) throw new Error(body.detail || r.statusText);
+    jobId = body.job_id; drawn = {};
+    $("#grid").innerHTML = ""; $("#result").hidden = false; $("#download").disabled = true;
+    poll();
+  } catch (e) {
+    alert("提交失败：" + e.message); $("#run").disabled = false;
+  }
+};
+
+async function poll() {
+  clearTimeout(timer);
+  try {
+    const r = await fetch(`api/jobs/${jobId}`);
+    const job = await r.json();
+    if (!r.ok) throw new Error(job.detail || r.statusText);
+    render(job);
+    if (job.status === "queued" || job.status === "running") { timer = setTimeout(poll, 1500); return; }
+  } catch (e) {
+    $("#status").innerHTML = `<span class="err">查询失败：${e.message}</span>`;
+    timer = setTimeout(poll, 3000); return;
+  }
+  $("#run").disabled = false;
+}
+
+function render(job) {
+  $("#bar").max = job.total; $("#bar").value = job.done;
+  let s = `${STATUS[job.status]}：${job.done}/${job.total}`;
+  if (job.failed) s += ` <span class="err">（失败 ${job.failed} 张，不计入下载）</span>`;
+  if (job.error) s += ` <span class="err">${job.error}</span>`;
+  $("#status").innerHTML = s;
+  $("#legend").innerHTML = job.keywords.map((k, i) => `<span><i style="background:${color(i)}"></i>${i}: ${escapeHtml(k)}</span>`).join("");
+  $("#download").disabled = job.status !== "done";
+  for (const img of job.images) if (img.status !== "pending" && !drawn[img.name]) addItem(img);
+}
+
+function escapeHtml(t) { const d = document.createElement("div"); d.textContent = t; return d.innerHTML; }
+
+function addItem(rec) {
+  drawn[rec.name] = true;
+  const div = document.createElement("div"); div.className = "item";
+  const canvas = document.createElement("canvas");
+  const meta = document.createElement("div"); meta.className = "meta";
+  let txt = `${escapeHtml(rec.name)} · ${rec.instances.length} 个目标`;
+  if (rec.warning) txt += `<br><span class="warn">${escapeHtml(rec.warning)}</span>`;
+  if (rec.error) txt += `<br><span class="err">${escapeHtml(rec.error)}</span>`;
+  meta.innerHTML = txt;
+  div.append(canvas, meta); $("#grid").append(div);
+  const img = new Image();
+  img.onload = () => {
+    draw(canvas, img, rec.instances, 1200);
+    canvas.onclick = () => { draw($("#viewer canvas"), img, rec.instances, 2400); $("#viewer").style.display = "flex"; };
+  };
+  img.src = `api/jobs/${jobId}/images/${encodeURIComponent(rec.name)}`;
+}
+
+function draw(canvas, img, instances, maxSide) {
+  const k = Math.min(1, maxSide / Math.max(img.width, img.height));
+  const W = canvas.width = Math.round(img.width * k), H = canvas.height = Math.round(img.height * k);
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(img, 0, 0, W, H);
+  ctx.lineWidth = Math.max(2, W / 400);
+  for (const it of instances) {
+    const c = color(it.class_id); ctx.strokeStyle = c; ctx.fillStyle = c + "55";
+    if (it.polygon) {
+      ctx.beginPath();
+      for (let i = 0; i < it.polygon.length; i += 2) ctx.lineTo(it.polygon[i] * W, it.polygon[i + 1] * H);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+    } else {
+      const [x1, y1, x2, y2] = it.box;
+      ctx.strokeRect(x1 * W, y1 * H, (x2 - x1) * W, (y2 - y1) * H);
+    }
+  }
+}
+
+$("#viewer").onclick = () => { $("#viewer").style.display = "none"; };
+$("#download").onclick = () => { location.href = `api/jobs/${jobId}/download`; };
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+# VLX-Seek 子进程环境（venv --system-site-packages，继承基础镜像的 torch）
+# 不装 causal_conv1d / flash-linear-attention：预编译轮子与 torch 版本 ABI 不符时
+# 会段错误；不装时 transformers 自动退回 PyTorch 实现
+transformers==5.13.0
+timm==1.0.9
+einops==0.6.1
+accelerate==1.4.0

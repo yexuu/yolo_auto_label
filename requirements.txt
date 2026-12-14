@@ -1,0 +1,12 @@
+# 主服务（LocateAnything + SAM + Web）；torch / torchvision 使用基础镜像自带版本
+# decord 官方无 Linux arm64 轮子，Dockerfile 中改装同名模块的 decord2
+fastapi==0.115.12
+uvicorn==0.34.2
+python-multipart==0.0.20
+transformers==4.57.6
+ultralytics==8.4.150
+peft==0.19.1
+accelerate==1.14.0
+lmdb==2.2.0
+pillow
+numpy

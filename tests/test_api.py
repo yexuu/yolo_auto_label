@@ -67,17 +67,34 @@ def test_detect_job_and_download(client):
     assert job["status"] == "done" and job["done"] == 2
     dl = client.get(f"/api/jobs/{job['job_id']}/download")
     zf = zipfile.ZipFile(io.BytesIO(dl.content))
-    assert "dataset/labels/a_b0.txt" in zf.namelist()
-    label = zf.read("dataset/labels/a_b0.txt").decode()
+    assert sorted(zf.namelist()) == [
+        "locate_anything/classes.txt", "locate_anything/data.yaml",
+        "locate_anything/labels/a_b0.txt", "locate_anything/labels/a_b1.txt"]
+    label = zf.read("locate_anything/labels/a_b0.txt").decode()
     assert label.splitlines()[1] == "1 0.300000 0.300000 0.400000 0.400000"
-    assert "names:" in zf.read("dataset/data.yaml").decode()
+    assert "names:" in zf.read("locate_anything/data.yaml").decode()
+
+
+def test_multi_model_job_outputs_one_set_per_model(client):
+    job = _wait(client, _submit(
+        client, model=["locate_anything", "vlx_seek", "vlx_seek"]).json()[
+            "job_id"])
+    assert job["status"] == "done" and job["total"] == 4
+    assert job["models"] == ["locate_anything", "vlx_seek"]
+    assert [r["model"] for r in job["images"]] == [
+        "locate_anything"] * 2 + ["vlx_seek"] * 2
+    dl = client.get(f"/api/jobs/{job['job_id']}/download")
+    names = zipfile.ZipFile(io.BytesIO(dl.content)).namelist()
+    assert "vlx_seek/labels/a_b1.txt" in names
+    assert "locate_anything/labels/a_b1.txt" in names
+    assert not any("images/" in n for n in names)
 
 
 def test_segment_job_writes_polygons(client):
     job = _wait(client, _submit(client, task="segment").json()["job_id"])
     dl = client.get(f"/api/jobs/{job['job_id']}/download")
     label = zipfile.ZipFile(io.BytesIO(dl.content)).read(
-        "dataset/labels/a_b0.txt").decode()
+        "locate_anything/labels/a_b0.txt").decode()
     assert label.splitlines()[0].split()[0] == "0"
     assert len(label.splitlines()[0].split()) == 7
 

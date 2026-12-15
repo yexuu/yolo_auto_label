@@ -6,8 +6,9 @@ HTTP 请求由 uvicorn 事件循环处理，提交任务后立即返回，前端
 任务目录 <data_dir>/jobs/<job_id>/：
     dataset/              见 app/labels.py 的数据集结构
     result.json           每张图的识别结果（供页面预览）
-    dataset.zip           任务完成后生成
-推理失败的图片不进入 zip（空标注会被训练当作负样本，造成漏标）。
+    dataset.zip           任务完成后生成，只含标注，不含图片
+一个任务可选多个模型：按模型依次跑完全部图片（只切换一次模型），
+每个模型各出一份标注。推理失败的图片不进入 zip（空标注会被训练当作负样本）。
 """
 import json
 import logging
@@ -44,6 +45,7 @@ class ImageRecord:
     instances: List[dict] = field(default_factory=list)
     warning: Optional[str] = None
     error: Optional[str] = None
+    model: str = ""                 # 识别该图所用模型
 
 
 @dataclass
@@ -51,7 +53,7 @@ class Job:
     """一个标注任务。"""
 
     job_id: str
-    model: str
+    models: List[str]
     task: str
     keywords: List[str]
     images: List[ImageRecord]
@@ -63,7 +65,7 @@ class Job:
         """供接口返回的任务快照。"""
         done = sum(r.status != "pending" for r in self.images)
         return {
-            "job_id": self.job_id, "model": self.model, "task": self.task,
+            "job_id": self.job_id, "models": self.models, "task": self.task,
             "keywords": self.keywords, "status": self.status,
             "error": self.error, "total": len(self.images), "done": done,
             "failed": sum(r.status == "failed" for r in self.images),
@@ -148,17 +150,17 @@ class JobManager:
             return self._jobs.get(job_id)
 
     def submit(self, files: Sequence[Tuple[str, bytes]], keywords: List[str],
-               model: str, task: str) -> Job:
+               models: List[str], task: str) -> Job:
         """保存图片并排队。
 
         Args:
             files: (原文件名, 内容) 列表。
             keywords: 关键词，下标即类别 ID。
-            model: 模型名。
+            models: 模型名列表（已去重），按顺序依次执行。
             task: "detect" 或 "segment"。
 
         Returns:
-            新任务。
+            新任务；images 按模型分组，每个模型一组完整图片记录。
 
         Raises:
             ValueError: 图片无效。
@@ -167,22 +169,25 @@ class JobManager:
         job_id = uuid.uuid4().hex[:12]
         ds = self.job_dir(job_id) / "dataset"
         used: set = set()
-        records: List[ImageRecord] = []
+        saved: List[Tuple[str, int, int]] = []
         try:
             for filename, data in files:
                 name = safe_name(filename, used)
-                width, height = save_image(data, ds / "images" / name)
-                records.append(ImageRecord(name, width, height))
-            write_text(ds / "data.yaml", data_yaml(keywords))
-            write_text(ds / "classes.txt", "\n".join(keywords) + "\n")
+                saved.append((name, *save_image(data, ds / "images" / name)))
+            for model in models:
+                write_text(ds / model / "data.yaml", data_yaml(keywords))
+                write_text(ds / model / "classes.txt",
+                           "\n".join(keywords) + "\n")
         except (ValueError, OSError):
             shutil.rmtree(self.job_dir(job_id), ignore_errors=True)
             raise
-        job = Job(job_id, model, task, keywords, records)
+        records = [ImageRecord(name, w, h, model=m)
+                   for m in models for name, w, h in saved]
+        job = Job(job_id, models, task, keywords, records)
         with self._lock:
             self._jobs[job_id] = job
         logger.info("任务 %s 已排队：%d 张图，模型 %s，类型 %s，关键词 %s",
-                    job_id, len(records), model, task, keywords)
+                    job_id, len(saved), models, task, keywords)
         self._pool.submit(self._run, job)
         return job
 
@@ -192,16 +197,16 @@ class JobManager:
             with Image.open(ds / "images" / rec.name) as img:
                 image = img.convert("RGB")
             result = self._models.predict(
-                job.model, image, job.keywords, job.task)
+                rec.model, image, job.keywords, job.task)
             lines = format_label_lines(result.instances, job.task)
-            write_text(ds / "labels" / f"{Path(rec.name).stem}.txt",
+            write_text(ds / rec.model / "labels" / f"{Path(rec.name).stem}.txt",
                        "\n".join(lines) + ("\n" if lines else ""))
             rec.instances = [asdict(i) for i in result.instances]
             rec.warning = result.warning
             rec.status = "done"
         except (RuntimeError, OSError, ValueError) as exc:
-            logger.error("任务 %s 图片 %s 推理失败：%s", job.job_id,
-                         rec.name, exc, exc_info=True)
+            logger.error("任务 %s 模型 %s 图片 %s 推理失败：%s", job.job_id,
+                         rec.model, rec.name, exc, exc_info=True)
             rec.error = str(exc)
             rec.status = "failed"
 
@@ -213,7 +218,10 @@ class JobManager:
         try:
             for rec in job.images:
                 self._process_one(job, rec, ds)
-            ok = [Path(r.name).stem for r in job.images if r.status == "done"]
+            ok: Dict[str, List[str]] = {}
+            for r in job.images:
+                if r.status == "done":
+                    ok.setdefault(r.model, []).append(Path(r.name).stem)
             if ok:
                 build_zip(ds, self.job_dir(job.job_id) / "dataset.zip", ok)
             write_text(self.job_dir(job.job_id) / "result.json",

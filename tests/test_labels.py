@@ -54,14 +54,13 @@ def test_build_zip_only_wanted(tmp_path):
     ds = tmp_path / "ds"
     for stem in ("a", "b"):
         write_text(ds / "images" / f"{stem}.jpg", "x")
-        write_text(ds / "labels" / f"{stem}.txt", "")
-    write_text(ds / "data.yaml", "nc: 0\n")
-    write_text(ds / "classes.txt", "\n")
+        write_text(ds / "m" / "labels" / f"{stem}.txt", "")
+    write_text(ds / "m" / "data.yaml", "nc: 0\n")
+    write_text(ds / "m" / "classes.txt", "\n")
     out = tmp_path / "out.zip"
-    assert build_zip(ds, out, ["a"]) == 1
-    names = zipfile.ZipFile(out).namelist()
-    assert "dataset/images/a.jpg" in names
-    assert "dataset/images/b.jpg" not in names
+    assert build_zip(ds, out, {"m": ["a"]}) == 1
+    assert sorted(zipfile.ZipFile(out).namelist()) == [
+        "m/classes.txt", "m/data.yaml", "m/labels/a.txt"]
 
 
 def test_data_yaml_resolves_from_any_cwd(tmp_path, monkeypatch):

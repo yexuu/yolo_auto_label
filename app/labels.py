@@ -1,17 +1,18 @@
 """YOLO 标注生成：关键词解析、掩码转多边形、标注行格式化、数据集打包。
 
-数据集目录结构（可直接用于 ultralytics 训练）：
-    images/<名>.<后缀>    原图（EXIF 已摆正）
-    labels/<名>.txt       每行 detect: "cls xc yc w h"；
-                          segment: "cls x1 y1 x2 y2 ..."（均归一化）
-    data.yaml             train/val/nc/names（无 path，按 yaml 所在目录解析）
-    classes.txt           每行一个类别名
+任务数据集目录结构（每个模型一份标注，图片共用）：
+    images/<名>.<后缀>          原图（EXIF 已摆正，仅供页面预览）
+    <模型>/labels/<名>.txt      每行 detect: "cls xc yc w h"；
+                                segment: "cls x1 y1 x2 y2 ..."（均归一化）
+    <模型>/data.yaml            train/val/nc/names（无 path，按 yaml 所在目录解析）
+    <模型>/classes.txt          每行一个类别名
+下载的 zip 不含图片：把图片放进 <模型>/images/ 即可直接用于 ultralytics 训练。
 """
 import logging
 import re
 import zipfile
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -131,7 +132,8 @@ def data_yaml(classes: Sequence[str]) -> str:
     """
     lines = [
         "# 由 yolo_auto_label 自动生成；train 与 val 同为全部图片，",
-        "# 正式训练前请自行划分验证集",
+        "# 正式训练前请自行划分验证集；图片放入同目录 images/，",
+        "# 文件名（不含后缀）与 labels/ 下的标注一一对应",
         "train: images",
         "val: images",
         f"nc: {len(classes)}",
@@ -144,36 +146,39 @@ def data_yaml(classes: Sequence[str]) -> str:
 
 
 def build_zip(
-    dataset_dir: Path, zip_path: Path, stems: Iterable[str]
+    dataset_dir: Path, zip_path: Path, stems: Dict[str, Iterable[str]]
 ) -> int:
-    """把数据集中指定图片及其标注打成 zip。
+    """把各模型的标注打成 zip（不含图片）。
+
+    zip 内结构：<模型>/data.yaml、<模型>/classes.txt、<模型>/labels/<名>.txt。
 
     Args:
-        dataset_dir: 含 images/、labels/、data.yaml、classes.txt 的目录。
+        dataset_dir: 任务数据集目录，其下每个模型一个子目录。
         zip_path: 输出 zip 路径。
-        stems: 要打包的图片名（不含后缀）；未列出的图片（如推理失败）不打包。
+        stems: 模型名 → 要打包的图片名（不含后缀）；未列出的图片
+            （如推理失败）不打包，以免空标注被当作负样本。
 
     Returns:
-        打包的图片数。
+        打包的标注文件数。
 
     Raises:
         IOError: 写 zip 失败或校验失败。
     """
-    wanted = set(stems)
-    images = sorted(
-        p for p in (dataset_dir / "images").iterdir() if p.stem in wanted)
+    count = 0
     tmp = zip_path.with_suffix(".tmp")
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name in ("data.yaml", "classes.txt"):
-            zf.write(dataset_dir / name, f"dataset/{name}")
-        for img in images:
-            label = dataset_dir / "labels" / f"{img.stem}.txt"
-            zf.write(img, f"dataset/images/{img.name}")
-            zf.write(label, f"dataset/labels/{label.name}")
+        for model, names in stems.items():
+            root = dataset_dir / model
+            for name in ("data.yaml", "classes.txt"):
+                zf.write(root / name, f"{model}/{name}")
+            for stem in sorted(set(names)):
+                zf.write(root / "labels" / f"{stem}.txt",
+                         f"{model}/labels/{stem}.txt")
+                count += 1
     with zipfile.ZipFile(tmp) as zf:
         bad = zf.testzip()
     if bad is not None:
         raise IOError(f"zip 校验失败，损坏条目：{bad}")
     tmp.replace(zip_path)
-    logger.info("已打包 %d 张图片到 %s", len(images), zip_path)
-    return len(images)
+    logger.info("已打包 %d 个标注文件到 %s", count, zip_path)
+    return count

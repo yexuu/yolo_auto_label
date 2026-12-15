@@ -25,7 +25,8 @@
   .err { color:#cf222e; } .warn { color:#9a6700; }
   #legend span { display:inline-block; margin-right:14px; }
   #legend i { display:inline-block; width:12px; height:12px; margin-right:4px; vertical-align:-1px; border-radius:2px; }
-  #grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:12px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:12px; }
+  .model-title { margin:14px 0 8px; font-weight:600; }
   .item { border:1px solid var(--line); border-radius:6px; overflow:hidden; background:#fff; }
   .item canvas { width:100%; display:block; background:#eaeef2; cursor:zoom-in; }
   .item .meta { padding:6px 8px; font-size:12px; word-break:break-all; }
@@ -46,9 +47,10 @@
     <div class="hint" style="margin:-8px 0 14px 108px">LocateAnything 建议用英文关键词；VLX-Seek 中英文均可</div>
     <div class="row">
       <label class="title">模型</label>
-      <label><input type="radio" name="model" value="locate_anything" checked> LocateAnything-3B</label>
-      <label><input type="radio" name="model" value="vlx_seek"> VLX-Seek-1.5-10B</label>
+      <label><input type="checkbox" name="model" value="locate_anything" checked> LocateAnything-3B</label>
+      <label><input type="checkbox" name="model" value="vlx_seek" checked> VLX-Seek-1.5-10B</label>
     </div>
+    <div class="hint" style="margin:-8px 0 14px 108px">选中多个模型时依次识别，每个模型各出一份标注</div>
     <div class="row">
       <label class="title">识别类型</label>
       <label><input type="radio" name="task" value="detect" checked> detect（检测框）</label>
@@ -61,7 +63,7 @@
   <div class="card" id="result" hidden>
     <div class="row" style="justify-content:space-between;margin-bottom:6px">
       <div id="status"></div>
-      <button id="download" disabled>下载 YOLO 数据集</button>
+      <button id="download" disabled>下载 YOLO 标注（不含图片）</button>
     </div>
     <progress id="bar" value="0" max="1"></progress>
     <div id="legend" style="margin:10px 0"></div>
@@ -76,6 +78,7 @@ const COLORS = ["#e6194b","#3cb44b","#4363d8","#f58231","#911eb4","#42d4f4","#f0
                 "#bfef45","#fabed4","#469990","#dcbeff","#9a6324","#800000","#aaffc3","#808000","#000075"];
 const color = i => COLORS[i % COLORS.length];
 const STATUS = {queued:"排队中", running:"识别中", done:"已完成", failed:"失败"};
+const MODEL_LABEL = {locate_anything:"LocateAnything-3B", vlx_seek:"VLX-Seek-1.5-10B"};
 let files = [], jobId = null, timer = null, drawn = {};
 
 function pick(list) {
@@ -95,7 +98,9 @@ $("#run").onclick = async () => {
   const fd = new FormData();
   files.forEach(f => fd.append("files", f, f.name));
   fd.append("keywords", keywords);
-  fd.append("model", document.querySelector("input[name=model]:checked").value);
+  const models = [...document.querySelectorAll("input[name=model]:checked")].map(i => i.value);
+  if (!models.length) return alert("请至少选择一个模型");
+  models.forEach(m => fd.append("model", m));
   fd.append("task", document.querySelector("input[name=task]:checked").value);
   $("#run").disabled = true;
   try {
@@ -128,18 +133,30 @@ async function poll() {
 function render(job) {
   $("#bar").max = job.total; $("#bar").value = job.done;
   let s = `${STATUS[job.status]}：${job.done}/${job.total}`;
-  if (job.failed) s += ` <span class="err">（失败 ${job.failed} 张，不计入下载）</span>`;
+  if (job.failed) s += ` <span class="err">（失败 ${job.failed} 项，不计入下载）</span>`;
   if (job.error) s += ` <span class="err">${escapeHtml(job.error)}</span>`;
   $("#status").innerHTML = s;
   $("#legend").innerHTML = job.keywords.map((k, i) => `<span><i style="background:${color(i)}"></i>${i}: ${escapeHtml(k)}</span>`).join("");
   $("#download").disabled = job.status !== "done";
-  for (const img of job.images) if (img.status !== "pending" && !drawn[img.name]) addItem(img);
+  for (const img of job.images) if (img.status !== "pending" && !drawn[`${img.model}/${img.name}`]) addItem(img);
+}
+
+// 每个模型一个结果分区，首次用到时创建
+function section(model) {
+  let grid = document.getElementById(`grid-${model}`);
+  if (!grid) {
+    const title = document.createElement("div"); title.className = "model-title";
+    title.textContent = MODEL_LABEL[model] || model;
+    grid = document.createElement("div"); grid.className = "grid"; grid.id = `grid-${model}`;
+    $("#grid").append(title, grid);
+  }
+  return grid;
 }
 
 function escapeHtml(t) { const d = document.createElement("div"); d.textContent = t; return d.innerHTML; }
 
 function addItem(rec) {
-  drawn[rec.name] = true;
+  drawn[`${rec.model}/${rec.name}`] = true;
   const div = document.createElement("div"); div.className = "item";
   const canvas = document.createElement("canvas");
   const meta = document.createElement("div"); meta.className = "meta";
@@ -147,7 +164,7 @@ function addItem(rec) {
   if (rec.warning) txt += `<br><span class="warn">${escapeHtml(rec.warning)}</span>`;
   if (rec.error) txt += `<br><span class="err">${escapeHtml(rec.error)}</span>`;
   meta.innerHTML = txt;
-  div.append(canvas, meta); $("#grid").append(div);
+  div.append(canvas, meta); section(rec.model).append(div);
   const img = new Image();
   img.onload = () => {
     draw(canvas, img, rec.instances, 1200);

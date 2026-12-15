@@ -7,10 +7,11 @@
     # 浏览器打开 http://<IP>:<port>/
 
 接口：
-    POST /api/jobs                 表单：files（多张）、keywords、model、task
+    POST /api/jobs                 表单：files（多张）、keywords、
+                                   model（可重复，多个模型各出一份标注）、task
     GET  /api/jobs/{id}            任务进度与每张图的结果
     GET  /api/jobs/{id}/images/{n} 预览原图
-    GET  /api/jobs/{id}/download   下载 YOLO 数据集 zip
+    GET  /api/jobs/{id}/download   下载 YOLO 标注 zip（不含图片）
     GET  /api/health               健康检查
 """
 import logging
@@ -92,12 +93,13 @@ async def read_upload(upload: UploadFile, limit: int) -> bytes:
 async def create_job(
     files: List[UploadFile] = File(...),
     keywords: str = Form(...),
-    model: str = Form(...),
+    model: List[str] = Form(...),
     task: str = Form(...),
 ) -> dict:
-    """创建标注任务。"""
+    """创建标注任务；model 可提交多个，每个模型各出一份标注。"""
     settings = get_settings()
-    if model not in MODEL_NAMES:
+    models = list(dict.fromkeys(model))     # 去重并保持顺序
+    if not models or any(m not in MODEL_NAMES for m in models):
         raise HTTPException(400, f"model 只能是 {MODEL_NAMES}")
     if task not in TASK_TYPES:
         raise HTTPException(400, f"task 只能是 {TASK_TYPES}")
@@ -111,7 +113,7 @@ async def create_job(
     payload = [(f.filename or "image", await read_upload(f, limit))
                for f in files]
     try:
-        job = jobs().submit(payload, words, model, task)
+        job = jobs().submit(payload, words, models, task)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except OSError as exc:
@@ -149,13 +151,13 @@ def get_image(job_id: str, name: str) -> FileResponse:
 
 @app.get("/api/jobs/{job_id}/download")
 def download(job_id: str) -> FileResponse:
-    """下载 YOLO 数据集 zip。"""
+    """下载 YOLO 标注 zip（不含图片）。"""
     job = _job_or_404(job_id)
     path = jobs().job_dir(job_id) / "dataset.zip"
     if job.status != "done" or not path.is_file():
         raise HTTPException(409, "任务尚未完成或没有可下载的结果")
     return FileResponse(path, media_type="application/zip",
-                        filename=f"yolo_{job.task}_{job_id}.zip")
+                        filename=f"yolo_{job.task}_labels_{job_id}.zip")
 
 
 @app.get("/api/health")

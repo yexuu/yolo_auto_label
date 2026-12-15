@@ -1,7 +1,7 @@
 # yolo_auto_label —— 关键词自动标注，生成 YOLO 训练数据
 
-在网页上传一张或多张图片、输入关键词，选择模型（LocateAnything-3B / VLX-Seek-1.5-10B）
-和识别类型（detect / segment），自动识别目标并生成可直接用于 ultralytics 训练的数据集 zip。
+在网页上传一张或多张图片、输入关键词，选择模型（LocateAnything-3B / VLX-Seek-1.5-10B，默认全选）
+和识别类型（detect / segment），自动识别目标并生成 ultralytics 格式的标注 zip（不含图片）。
 
 ## 1. 工作流程
 
@@ -10,25 +10,32 @@
                                           ├─ LocateAnything（本进程，transformers 4.57）
                                           └─ VLX-Seek（子进程 /opt/vlx_venv，transformers 5.13）
                                           segment：框 ──▶ SAM 2.1-b ──▶ 多边形
-                                          ──▶ labels/*.txt + data.yaml ──▶ dataset.zip
+                                          ──▶ <模型>/labels/*.txt + data.yaml ──▶ zip
 ```
 
 - 关键词以逗号、分号或换行分隔，**顺序即类别 ID**，类别名就是关键词本身（中文也可）。
-- 同一时刻只常驻一个识别模型，切换模型时释放旧模型的显存。
+- 选中多个模型时，按模型依次跑完全部图片，**每个模型各出一份标注**，页面按模型分区展示。
+- 同一时刻只常驻一个识别模型，切换模型时释放旧模型的显存（多模型任务只切换一次）。
 - 推理失败的图片不打进 zip，避免空标注被当成负样本。
 
-## 2. 下载的数据集结构
+## 2. 下载的标注结构（不含图片）
 
 ```
-dataset/
-├── data.yaml        # nc / names / train / val（不写 path，按 yaml 所在目录解析）
+locate_anything/                # 每个选中的模型一个目录
+├── data.yaml                   # nc / names / train / val（不写 path，按 yaml 所在目录解析）
 ├── classes.txt
-├── images/*.jpg     # 带 EXIF 旋转的图片已摆正
-└── labels/*.txt     # detect: cls xc yc w h；segment: cls x1 y1 x2 y2 ...（均归一化）
+└── labels/*.txt                # detect: cls xc yc w h；segment: cls x1 y1 x2 y2 ...（均归一化）
+vlx_seek/
+└── ...（同上）
 ```
 
-解压后直接训练：`yolo train data=dataset/data.yaml model=yolo11n.pt`（segment 用 `-seg` 模型）。
-注意 train 和 val 是同一批图片，正式训练前请自行划分验证集。
+训练前把图片放进对应模型目录的 `images/`（与 `labels/` 同级），再
+`yolo train data=locate_anything/data.yaml model=yolo11n.pt`（segment 用 `-seg` 模型）。
+
+- 标注文件名 = 页面上显示的图片名（不含后缀）。原文件名中的空格和特殊字符会被替换成 `_`，
+  重名会加 `_1` 等后缀，这种图片要按页面上的名字重命名后再放入 `images/`。
+- 坐标基于 EXIF 摆正后的图片；ultralytics 读图时同样按 EXIF 摆正，直接用原图即可。
+- train 和 val 是同一批图片，正式训练前请自行划分验证集。
 
 ## 3. 本机运行（开发）
 
@@ -49,11 +56,19 @@ python3 -m pytest -q tests
 **第一步：在联网的 DGX Spark 上打包**（arm64 镜像必须在 arm64 机器上构建）
 
 ```bash
-./package.sh pack --with-models /path/to/weights   # 带模型（约 27G）
-./package.sh pack                                  # 不带模型，部署时再自行放置
+./package.sh pack       # 构建镜像并导出部署包（不含模型）
 ```
 
-模型根目录支持两种结构，打包时统一整理成容器所需结构；打包前先校验模型，缺失时直接报出缺的文件：
+产物在 `dist/yolo_auto_label_<版本>_arm64/`：
+
+```
+image/yolo_auto_label-<版本>.tar.gz  + SHA256SUMS
+config/config.ini                    # 容器配置 + [deploy] 宿主机参数
+data/  package.sh  VERSION  README.md
+```
+
+**模型不打进部署包**，单独拷到目标机任意目录，在 `config/config.ini` 的 `[deploy] models_dir`
+填该目录。支持两种结构，`deploy` 时先校验（缺失直接报出缺的文件），再逐个挂载到容器：
 
 ```
 # 平铺结构                                  # 嵌套结构
@@ -63,19 +78,10 @@ wedetect_base_uni.pth                       vlx_seek/wedetect_base_uni.pth
 segment/sam2.1_b.pt（或 sam2.1_b.pt）       segment/sam2.1_b.pt
 ```
 
-产物在 `dist/yolo_auto_label_<版本>_arm64/`：
-
-```
-image/yolo_auto_label-<版本>.tar.gz  + SHA256SUMS
-config/config.ini                    # 容器配置 + [deploy] 宿主机参数
-models/LocateAnything/  models/vlx_seek/{VLX-Seek-1.5-10B/,wedetect_base_uni.pth}  models/segment/sam2.1_b.pt
-data/  package.sh  VERSION  README.md
-```
-
 可用环境变量覆盖构建参数：`BASE_IMAGE`（默认 `docker.1ms.run/nvidia/cuda:13.0.2-cudnn-runtime-ubuntu24.04`）、
 `PIP_INDEX_URL`（默认 `https://mirrors.cloud.tencent.com/pypi/simple/`）。
 
-**第二步：把整个目录拷到离线 Spark，执行**
+**第二步：把整个目录拷到离线 Spark，改 `config/config.ini` 的 `models_dir` 后执行**
 
 ```bash
 cd yolo_auto_label_<版本>_arm64
@@ -105,7 +111,7 @@ cd yolo_auto_label_<版本>_arm64
 ⏱ 预计执行时间
 ├─ 正常情况：LocateAnything 约 1～3 秒/张/关键词组；VLX-Seek 约 2～20 秒/张；segment 另加 <1 秒/张
 ├─ 首次运行：模型加载 LocateAnything 约 10～30 秒，VLX-Seek 约 30～120 秒（19G 权重，冷盘更慢）
-├─ 打包：首次 build 约 10～30 分钟（取决于网络），导出镜像约 5～10 分钟，拷贝模型约 5～15 分钟
+├─ 打包：首次 build 约 10～30 分钟（取决于网络），导出镜像约 5～10 分钟（不拷贝模型）
 └─ 超时判断：deploy 超过 3 分钟未就绪、或单张图超过 request_timeout，按第 7 节排查
 ```
 

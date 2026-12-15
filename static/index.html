@@ -26,7 +26,10 @@
   #legend span { display:inline-block; margin-right:14px; }
   #legend i { display:inline-block; width:12px; height:12px; margin-right:4px; vertical-align:-1px; border-radius:2px; }
   .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:12px; }
-  .model-title { margin:14px 0 8px; font-weight:600; }
+  .grid[hidden], #tabs[hidden] { display:none; }
+  #tabs { display:flex; gap:4px; border-bottom:1px solid var(--line); margin:10px 0 12px; }
+  #tabs button { background:none; color:var(--muted); border:1px solid transparent; border-radius:6px 6px 0 0; margin-bottom:-1px; padding:8px 16px; }
+  #tabs button.active { background:#fff; color:var(--fg); border-color:var(--line); border-bottom-color:#fff; font-weight:600; }
   .item { border:1px solid var(--line); border-radius:6px; overflow:hidden; background:#fff; }
   .item canvas { width:100%; display:block; background:#eaeef2; cursor:zoom-in; }
   .item .meta { padding:6px 8px; font-size:12px; word-break:break-all; }
@@ -67,6 +70,7 @@
     </div>
     <progress id="bar" value="0" max="1"></progress>
     <div id="legend" style="margin:10px 0"></div>
+    <div id="tabs"></div>
     <div id="grid"></div>
   </div>
 </main>
@@ -79,7 +83,7 @@ const COLORS = ["#e6194b","#3cb44b","#4363d8","#f58231","#911eb4","#42d4f4","#f0
 const color = i => COLORS[i % COLORS.length];
 const STATUS = {queued:"排队中", running:"识别中", done:"已完成", failed:"失败"};
 const MODEL_LABEL = {locate_anything:"LocateAnything-3B", vlx_seek:"VLX-Seek-1.5-10B"};
-let files = [], jobId = null, timer = null, drawn = {};
+let files = [], jobId = null, timer = null, drawn = {}, active = null;  // active：当前标签页的模型
 
 function pick(list) {
   files = [...list].filter(f => f.type.startsWith("image/"));
@@ -107,7 +111,7 @@ $("#run").onclick = async () => {
     const r = await fetch("api/jobs", {method:"POST", body:fd});
     const body = await r.json();
     if (!r.ok) throw new Error(body.detail || r.statusText);
-    jobId = body.job_id; drawn = {};
+    jobId = body.job_id; drawn = {}; active = null;
     $("#grid").innerHTML = ""; $("#result").hidden = false; $("#download").disabled = true;
     poll();
   } catch (e) {
@@ -139,16 +143,34 @@ function render(job) {
   $("#legend").innerHTML = job.keywords.map((k, i) => `<span><i style="background:${color(i)}"></i>${i}: ${escapeHtml(k)}</span>`).join("");
   $("#download").disabled = job.status !== "done";
   for (const img of job.images) if (img.status !== "pending" && !drawn[`${img.model}/${img.name}`]) addItem(img);
+  renderTabs(job);
 }
 
-// 每个模型一个结果分区，首次用到时创建
+// 模型标签页：每个模型一个标签（含进度与目标数），只显示当前标签的结果；单模型时隐藏标签栏
+function renderTabs(job) {
+  if (!active) active = job.models[0];
+  $("#tabs").hidden = job.models.length < 2;
+  $("#tabs").innerHTML = "";
+  for (const m of job.models) {
+    const recs = job.images.filter(r => r.model === m);
+    const done = recs.filter(r => r.status !== "pending").length;
+    const objs = recs.reduce((s, r) => s + r.instances.length, 0);
+    const b = document.createElement("button");
+    b.textContent = `${MODEL_LABEL[m] || m}（${done}/${recs.length} 张 · ${objs} 个目标）`;
+    if (m === active) b.className = "active";
+    b.onclick = () => { active = m; renderTabs(job); };
+    $("#tabs").append(b);
+  }
+  for (const g of document.querySelectorAll("#grid .grid")) g.hidden = g.id !== `grid-${active}`;
+}
+
+// 每个模型一个结果区，首次用到时创建
 function section(model) {
   let grid = document.getElementById(`grid-${model}`);
   if (!grid) {
-    const title = document.createElement("div"); title.className = "model-title";
-    title.textContent = MODEL_LABEL[model] || model;
     grid = document.createElement("div"); grid.className = "grid"; grid.id = `grid-${model}`;
-    $("#grid").append(title, grid);
+    grid.hidden = model !== active;
+    $("#grid").append(grid);
   }
   return grid;
 }

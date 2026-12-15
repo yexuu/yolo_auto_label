@@ -56,7 +56,8 @@ python3 -m pytest -q tests
 **第一步：在联网的 DGX Spark 上打包**（arm64 镜像必须在 arm64 机器上构建）
 
 ```bash
-./package.sh pack       # 构建镜像并导出部署包（不含模型）
+./package.sh pack --with-models /path/to/weights   # 带模型（约 27G），部署时无需另放模型
+./package.sh pack                                  # 不带模型，模型单独拷到目标机
 ```
 
 产物在 `dist/yolo_auto_label_<版本>_arm64/`：
@@ -64,11 +65,13 @@ python3 -m pytest -q tests
 ```
 image/yolo_auto_label-<版本>.tar.gz  + SHA256SUMS
 config/config.ini                    # 容器配置 + [deploy] 宿主机参数
+models/                              # 仅 --with-models：统一整理为嵌套结构，跳过演示视频/图片、日志、training_args.bin
 data/  package.sh  VERSION  README.md
 ```
 
-**模型不打进部署包**，单独拷到目标机任意目录，在 `config/config.ini` 的 `[deploy] models_dir`
-填该目录。支持两种结构，`deploy` 时先校验（缺失直接报出缺的文件），再逐个挂载到容器：
+模型目录由 `config/config.ini` 的 `[deploy] models_dir` 指定（默认 `./models`，即带模型打包时的
+部署包内 `models/`；不带模型时改成目标机上的模型目录）。打包和 `deploy` 前都会先校验模型
+（缺失直接报出缺的文件），`deploy` 时逐个挂载到容器。支持两种结构：
 
 ```
 # 平铺结构                                  # 嵌套结构
@@ -81,7 +84,7 @@ segment/sam2.1_b.pt（或 sam2.1_b.pt）       segment/sam2.1_b.pt
 可用环境变量覆盖构建参数：`BASE_IMAGE`（默认 `docker.1ms.run/nvidia/cuda:13.0.2-cudnn-runtime-ubuntu24.04`）、
 `PIP_INDEX_URL`（默认 `https://mirrors.cloud.tencent.com/pypi/simple/`）。
 
-**第二步：把整个目录拷到离线 Spark，改 `config/config.ini` 的 `models_dir` 后执行**
+**第二步：把整个目录拷到离线 Spark（不带模型打包时先改 `config/config.ini` 的 `models_dir`），执行**
 
 ```bash
 cd yolo_auto_label_<版本>_arm64
@@ -111,7 +114,7 @@ cd yolo_auto_label_<版本>_arm64
 ⏱ 预计执行时间
 ├─ 正常情况：LocateAnything 约 1～3 秒/张/关键词组；VLX-Seek 约 2～20 秒/张；segment 另加 <1 秒/张
 ├─ 首次运行：模型加载 LocateAnything 约 10～30 秒，VLX-Seek 约 30～120 秒（19G 权重，冷盘更慢）
-├─ 打包：首次 build 约 10～30 分钟（取决于网络），导出镜像约 5～10 分钟（不拷贝模型）
+├─ 打包：首次 build 约 10～30 分钟（取决于网络），导出镜像约 5～10 分钟，--with-models 拷贝模型约 5～15 分钟
 └─ 超时判断：deploy 超过 3 分钟未就绪、或单张图超过 request_timeout，按第 7 节排查
 ```
 

@@ -53,7 +53,7 @@
       <label><input type="checkbox" name="model" value="locate_anything" checked> LocateAnything-3B</label>
       <label><input type="checkbox" name="model" value="vlx_seek" checked> VLX-Seek-1.5-10B</label>
     </div>
-    <div class="hint" style="margin:-8px 0 14px 108px">选中多个模型时依次识别，每个模型各出一份标注</div>
+    <div class="hint" style="margin:-8px 0 14px 108px">选中多个模型时依次识别，每个模型各出一份标注；两个都选时另出一份融合结果（只保留两者都检出的目标）</div>
     <div class="row">
       <label class="title">识别类型</label>
       <label><input type="radio" name="task" value="detect" checked> detect（检测框）</label>
@@ -82,7 +82,7 @@ const COLORS = ["#e6194b","#3cb44b","#4363d8","#f58231","#911eb4","#42d4f4","#f0
                 "#bfef45","#fabed4","#469990","#dcbeff","#9a6324","#800000","#aaffc3","#808000","#000075"];
 const color = i => COLORS[i % COLORS.length];
 const STATUS = {queued:"排队中", running:"识别中", done:"已完成", failed:"失败"};
-const MODEL_LABEL = {locate_anything:"LocateAnything-3B", vlx_seek:"VLX-Seek-1.5-10B"};
+const MODEL_LABEL = {fused:"融合结果", locate_anything:"LocateAnything-3B", vlx_seek:"VLX-Seek-1.5-10B"};
 let files = [], jobId = null, timer = null, drawn = {}, active = null;  // active：当前标签页的模型
 
 function pick(list) {
@@ -148,10 +148,12 @@ function render(job) {
 
 // 模型标签页：每个模型一个标签（含进度与目标数），只显示当前标签的结果；单模型时隐藏标签栏
 function renderTabs(job) {
-  if (!active) active = job.models[0];
-  $("#tabs").hidden = job.models.length < 2;
+  // 标签来自结果记录；有融合结果时排在最前并默认显示
+  const views = [...new Set(job.images.map(r => r.model))].sort((x, y) => (y === "fused") - (x === "fused"));
+  if (!active) active = views[0];
+  $("#tabs").hidden = views.length < 2;
   $("#tabs").innerHTML = "";
-  for (const m of job.models) {
+  for (const m of views) {
     const recs = job.images.filter(r => r.model === m);
     const done = recs.filter(r => r.status !== "pending").length;
     const objs = recs.reduce((s, r) => s + r.instances.length, 0);

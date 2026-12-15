@@ -79,15 +79,55 @@ def test_multi_model_job_outputs_one_set_per_model(client):
     job = _wait(client, _submit(
         client, model=["locate_anything", "vlx_seek", "vlx_seek"]).json()[
             "job_id"])
-    assert job["status"] == "done" and job["total"] == 4
+    assert job["status"] == "done" and job["total"] == 6
     assert job["models"] == ["locate_anything", "vlx_seek"]
     assert [r["model"] for r in job["images"]] == [
-        "locate_anything"] * 2 + ["vlx_seek"] * 2
+        "locate_anything"] * 2 + ["vlx_seek"] * 2 + ["fused"] * 2
     dl = client.get(f"/api/jobs/{job['job_id']}/download")
-    names = zipfile.ZipFile(io.BytesIO(dl.content)).namelist()
+    zf = zipfile.ZipFile(io.BytesIO(dl.content))
+    names = zf.namelist()
     assert "vlx_seek/labels/a_b1.txt" in names
     assert "locate_anything/labels/a_b1.txt" in names
+    assert "fused/data.yaml" in names
     assert not any("images/" in n for n in names)
+    # 两个假模型框完全相同 → 融合结果与单模型一致
+    assert zf.read("fused/labels/a_b0.txt") == zf.read(
+        "vlx_seek/labels/a_b0.txt")
+
+
+def test_single_model_job_has_no_fusion(client):
+    job = _wait(client, _submit(client).json()["job_id"])
+    assert {r["model"] for r in job["images"]} == {"locate_anything"}
+
+
+class ShiftedDetector(FakeDetector):
+    """第 0 类框与 FakeDetector 重合，第 1 类框完全错开。"""
+
+    def predict(self, image, keywords):
+        return ImageResult([Instance(0, (0.1, 0.1, 0.5, 0.5)),
+                            Instance(1, (0.6, 0.6, 0.9, 0.9))])
+
+
+def test_fusion_keeps_only_agreed_objects(client, monkeypatch):
+    monkeypatch.setitem(manager.FACTORIES, "vlx_seek", ShiftedDetector)
+    job = _wait(client, _submit(
+        client, model=["locate_anything", "vlx_seek"], task="segment",
+        n=1).json()["job_id"])
+    fused = [r for r in job["images"] if r["model"] == "fused"][0]
+    assert fused["status"] == "done"
+    assert [i["class_id"] for i in fused["instances"]] == [0]
+    assert fused["instances"][0]["polygon"]       # segment 时重新生成多边形
+
+
+def test_fusion_fails_when_source_model_fails(client, monkeypatch):
+    monkeypatch.setitem(manager.FACTORIES, "vlx_seek", DyingDetector)
+    job = _wait(client, _submit(
+        client, model=["locate_anything", "vlx_seek"], n=1).json()["job_id"])
+    fused = [r for r in job["images"] if r["model"] == "fused"][0]
+    assert fused["status"] == "failed" and "vlx_seek" in fused["error"]
+    dl = client.get(f"/api/jobs/{job['job_id']}/download")
+    names = zipfile.ZipFile(io.BytesIO(dl.content)).namelist()
+    assert not any(n.startswith("fused/") for n in names)
 
 
 def test_segment_job_writes_polygons(client):

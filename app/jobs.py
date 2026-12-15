@@ -8,7 +8,9 @@ HTTP 请求由 uvicorn 事件循环处理，提交任务后立即返回，前端
     result.json           每张图的识别结果（供页面预览）
     dataset.zip           任务完成后生成，只含标注，不含图片
 一个任务可选多个模型：按模型依次跑完全部图片（只切换一次模型），
-每个模型各出一份标注。推理失败的图片不进入 zip（空标注会被训练当作负样本）。
+每个模型各出一份标注；选了两个模型时最后再生成一份融合结果（fused，
+只保留两个模型都检出的目标，见 app/fusion.py）。
+推理失败的图片不进入 zip（空标注会被训练当作负样本）。
 """
 import json
 import logging
@@ -24,8 +26,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from app.fusion import FUSED, fuse_instances
 from app.labels import build_zip, data_yaml, format_label_lines, write_text
+from app.models import sam
 from app.models.manager import ModelManager
+from app.types import ImageResult, Instance
 
 logger = logging.getLogger(__name__)
 
@@ -174,15 +179,17 @@ class JobManager:
             for filename, data in files:
                 name = safe_name(filename, used)
                 saved.append((name, *save_image(data, ds / "images" / name)))
-            for model in models:
-                write_text(ds / model / "data.yaml", data_yaml(keywords))
-                write_text(ds / model / "classes.txt",
+            # 两个模型时追加融合结果，放在最后：执行时两个模型已跑完
+            views = models + [FUSED] if len(models) > 1 else models
+            for view in views:
+                write_text(ds / view / "data.yaml", data_yaml(keywords))
+                write_text(ds / view / "classes.txt",
                            "\n".join(keywords) + "\n")
         except (ValueError, OSError):
             shutil.rmtree(self.job_dir(job_id), ignore_errors=True)
             raise
-        records = [ImageRecord(name, w, h, model=m)
-                   for m in models for name, w, h in saved]
+        records = [ImageRecord(name, w, h, model=v)
+                   for v in views for name, w, h in saved]
         job = Job(job_id, models, task, keywords, records)
         with self._lock:
             self._jobs[job_id] = job
@@ -191,13 +198,35 @@ class JobManager:
         self._pool.submit(self._run, job)
         return job
 
+    def _fuse(self, job: Job, rec: ImageRecord,
+              image: Image.Image) -> ImageResult:
+        """融合两个模型对同一张图的结果；segment 时用 SAM 为融合框重新生成多边形。
+
+        Raises:
+            ValueError: 参与融合的模型中有该图推理失败。
+        """
+        srcs = [r for r in job.images
+                if r.name == rec.name and r.model in job.models]
+        failed = [r.model for r in srcs if r.status != "done"]
+        if failed:
+            raise ValueError(f"模型 {', '.join(failed)} 推理失败，无法融合")
+        a, b = ([Instance(i["class_id"], tuple(i["box"]))
+                 for i in r.instances] for r in srcs)
+        fused = fuse_instances(a, b)
+        if job.task == "segment" and fused:
+            fused = sam.add_polygons(image, fused)
+        return ImageResult(fused)
+
     def _process_one(self, job: Job, rec: ImageRecord, ds: Path) -> None:
-        """推理一张图并写标注；失败只记录到该图，不中断任务。"""
+        """推理（或融合）一张图并写标注；失败只记录到该图，不中断任务。"""
         try:
             with Image.open(ds / "images" / rec.name) as img:
                 image = img.convert("RGB")
-            result = self._models.predict(
-                rec.model, image, job.keywords, job.task)
+            if rec.model == FUSED:
+                result = self._fuse(job, rec, image)
+            else:
+                result = self._models.predict(
+                    rec.model, image, job.keywords, job.task)
             lines = format_label_lines(result.instances, job.task)
             write_text(ds / rec.model / "labels" / f"{Path(rec.name).stem}.txt",
                        "\n".join(lines) + ("\n" if lines else ""))

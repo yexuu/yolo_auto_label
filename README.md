@@ -53,6 +53,16 @@ python3 -m pytest -q tests
 ./package.sh pack                                  # 不带模型，部署时再自行放置
 ```
 
+模型根目录支持两种结构，打包时统一整理成容器所需结构；打包前先校验模型，缺失时直接报出缺的文件：
+
+```
+# 平铺结构                                  # 嵌套结构
+LocateAnything-3B/（或 LocateAnything/）    LocateAnything/
+VLX-Seek-1.5-10B/                           vlx_seek/VLX-Seek-1.5-10B/
+wedetect_base_uni.pth                       vlx_seek/wedetect_base_uni.pth
+segment/sam2.1_b.pt（或 sam2.1_b.pt）       segment/sam2.1_b.pt
+```
+
 产物在 `dist/yolo_auto_label_<版本>_arm64/`：
 
 ```

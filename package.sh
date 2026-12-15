@@ -4,8 +4,8 @@
 # 用法（联网构建机，推荐直接用一台联网的 DGX Spark，产出 arm64 镜像）：
 #   ./package.sh build                        构建镜像 yolo_auto_label:<版本>
 #   ./package.sh pack [--with-models DIR]     构建并导出离线部署包到 dist/
-#        DIR 为模型根目录（含 LocateAnything/、vlx_seek/、segment/），
-#        给出时把所需模型一并拷进部署包（约 27G）
+#        DIR 为模型根目录，LocateAnything(-3B)/、VLX-Seek-1.5-10B/、
+#        wedetect_base_uni.pth、sam2.1_b.pt 可平铺或放在 vlx_seek/、segment/ 下（约 27G）
 #
 # 用法（离线目标机，在解压后的部署包目录内执行）：
 #   ./package.sh deploy                       导入镜像（如未导入）并启动容器
@@ -53,24 +53,48 @@ cmd_build() {
     log "镜像构建完成：$IMAGE"
 }
 
-# 拷贝模型：只拷推理所需文件，跳过 LocateAnything 目录中的演示视频、结果图和日志
-copy_models() {
-    local src="$1" dst="$2"
+# 在模型根目录下按候选相对路径依次查找，输出第一个存在的路径
+find_model() {
+    local src="$1" p
+    shift
+    for p in "$@"; do
+        [[ -e "$src/$p" ]] && { echo "$src/$p"; return 0; }
+    done
+    return 1
+}
+
+# 定位 4 个模型，兼容 wdm/weights 嵌套结构和平铺结构；结果存入 M_* 全局变量
+locate_models() {
+    local src="$1" f
     command -v rsync >/dev/null || die "拷贝模型需要 rsync"
-    [[ -d "$src/LocateAnything" && -d "$src/vlx_seek/VLX-Seek-1.5-10B" \
-        && -f "$src/vlx_seek/wedetect_base_uni.pth" \
-        && -f "$src/segment/sam2.1_b.pt" ]] || die "模型目录 $src 结构不完整"
+    f="$(find_model "$src" LocateAnything/config.json \
+        LocateAnything-3B/config.json)" \
+        || die "$src 下找不到 LocateAnything/ 或 LocateAnything-3B/（含 config.json）"
+    M_LA="$(dirname "$f")"
+    f="$(find_model "$src" vlx_seek/VLX-Seek-1.5-10B/config.json \
+        VLX-Seek-1.5-10B/config.json)" \
+        || die "$src 下找不到 VLX-Seek-1.5-10B/（含 config.json）"
+    M_VLX="$(dirname "$f")"
+    M_WD="$(find_model "$src" vlx_seek/wedetect_base_uni.pth \
+        wedetect_base_uni.pth)" || die "$src 下找不到 wedetect_base_uni.pth"
+    M_SAM="$(find_model "$src" segment/sam2.1_b.pt sam2.1_b.pt)" \
+        || die "$src 下找不到 segment/sam2.1_b.pt"
+    log "模型定位：$M_LA | $M_VLX | $M_WD | $M_SAM"
+}
+
+# 拷贝模型到部署包（统一为容器所需结构），跳过演示视频、结果图和日志
+copy_models() {
+    local dst="$1"
     mkdir -p "$dst/vlx_seek" "$dst/segment"
     log "拷贝 LocateAnything"
     rsync -a --exclude '*.jpg' --exclude '*.log' --exclude 'video*' \
         --exclude 'pic' --exclude 'assets' --exclude '.cache' --exclude '.claude' \
         --exclude '__pycache__' --exclude 'training_args.bin' \
-        "$src/LocateAnything/" "$dst/LocateAnything/"
+        "$M_LA/" "$dst/LocateAnything/"
     log "拷贝 VLX-Seek（约 19G）"
-    rsync -a --exclude '.cache' "$src/vlx_seek/VLX-Seek-1.5-10B/" \
-        "$dst/vlx_seek/VLX-Seek-1.5-10B/"
-    cp "$src/vlx_seek/wedetect_base_uni.pth" "$dst/vlx_seek/"
-    cp "$src/segment/sam2.1_b.pt" "$dst/segment/"
+    rsync -a --exclude '.cache' "$M_VLX/" "$dst/vlx_seek/VLX-Seek-1.5-10B/"
+    cp "$M_WD" "$dst/vlx_seek/"
+    cp "$M_SAM" "$dst/segment/"
 }
 
 cmd_pack() {
@@ -78,7 +102,10 @@ cmd_pack() {
     if [[ "${1:-}" == "--with-models" ]]; then
         models_src="${2:?--with-models 需要模型根目录}"
         [[ -d "$models_src" ]] || die "模型目录不存在：$models_src"
+        locate_models "$models_src"   # 构建前先校验，避免构建导出后才失败
     fi
+    [[ -e "$ROOT/dist/${APP}_${VERSION}_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" ]] \
+        && die "输出目录已存在，请先移走：$ROOT/dist/（上次失败的残留可直接删除）"
     cmd_build
     local arch out
     arch="$(docker image inspect -f '{{.Architecture}}' "$IMAGE")"
@@ -90,7 +117,7 @@ cmd_pack() {
     (cd "$out/image" && sha256sum "$APP-$VERSION.tar.gz" > SHA256SUMS)
     cp "$ROOT/package.sh" "$ROOT/VERSION" "$ROOT/README.md" "$out/"
     cp "$ROOT/config/config.docker.ini" "$out/config/config.ini"
-    [[ -n "$models_src" ]] && copy_models "$models_src" "$out/models"
+    [[ -n "$models_src" ]] && copy_models "$out/models"
     log "部署包已生成：$out"
     log "把整个目录拷到目标机后执行：cd $(basename "$out") && ./package.sh deploy"
 }
